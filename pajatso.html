@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pajatso</title>
+<style>
+  body{margin:0;background:#e8601f;color:#fff;font:600 15px system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;gap:8px;padding:8px;user-select:none;-webkit-user-select:none}
+  canvas{width:min(94vw,360px,calc((100vh - 130px)*.72));border:14px solid #7a4a1c;border-radius:6px;background:#b5122b}
+  .row{display:flex;gap:12px}
+  button{font:inherit;padding:14px 26px;border:0;border-radius:8px;background:#222;color:#fff;touch-action:none}
+  #info{min-height:20px;text-align:center}
+</style>
+<div id="info"></div>
+<canvas id="c" width="360" height="500"></canvas>
+<div class="row">
+  <button id="L">◀ Left (A)</button>
+  <button id="R">Right (L) ▶</button>
+</div>
+<div>Hold to charge, release to flick</div>
+<script>
+const g = document.getElementById('c').getContext('2d'), info = document.getElementById('info');
+const SLOTS = ['R',1,1.5,1.5,7,1.5,1.5,1,'R'];
+const slotX = i => 36 + i*36;
+const ROW = 150, START = 330, G = 900, A = 73*Math.PI/180, DT = 1/240;
+const COLS = 14, MAX = 12, colX = i => 24 + i*24;
+let money, cols, coin, charge, msg, flash;
+
+function reset(){
+  money = 10; coin = charge = flash = null;
+  cols = Array.from({length:COLS}, () => Math.floor(Math.random()*7));
+  msg = 'Onnea! (Good luck!)';
+}
+const power = () => {                 // sweeps 0 → 1 → 0 while held
+  const t = (performance.now()-charge.t)/900 % 2;
+  return t < 1 ? t : 2-t;
+};
+function press(side){
+  if (coin || charge) return;
+  if (money < 1) return reset();
+  charge = {side, t:performance.now()};
+}
+function release(side){
+  if (!charge || charge.side !== side) return;
+  const v = 590 + 270*power(), dir = side === 'L' ? 1 : -1;
+  coin = {x: side === 'L' ? 15 : 345, y: START, vx: dir*v*Math.cos(A), vy: -v*Math.sin(A)};
+  money -= 1; charge = null; msg = '';
+}
+function win(i){
+  const s = SLOTS[i];
+  if (s === 'R'){             // house rule: R empties the tallest column to you
+    const k = cols.indexOf(Math.max(...cols)), n = cols[k];
+    cols[k] = 0; money += n; msg = `R! A column drops: +${n} mk`;
+  } else { money += s; msg = `Voitto! +${s.toFixed(2)} mk`; }
+  flash = {i, until: performance.now()+900}; coin = null;
+}
+function step(){
+  const c = coin, oy = c.y;
+  c.vy += G*DT; c.x += c.vx*DT; c.y += c.vy*DT;
+  if (c.x < 10 || c.x > 350){ c.x = Math.max(10, Math.min(350, c.x)); c.vx *= -.5; }
+  if (c.y < 12){ c.y = 12; c.vy *= -.3; }
+  if (oy < ROW && c.y >= ROW){
+    for (let i=0;i<9;i++){
+      const d = c.x - slotX(i);
+      if (Math.abs(d) < 3.5) return win(i);
+      if (Math.abs(d) < 10){ c.y = ROW-1; c.vy *= -.35; c.vx = c.vx*.4 + Math.sign(d)*50; msg = 'Rim!'; }
+    }
+  }
+  if (c.vy > 0 && c.y > 345){        // missed: coin joins a storage column
+    const k = Math.max(0, Math.min(COLS-1, Math.round((c.x-24)/24)));
+    if (cols[k] < MAX) cols[k]++;    // a full column spills into the house box
+    msg = 'Ohi! (Missed)'; coin = null;
+  }
+}
+function disc(x,y){
+  g.fillStyle='#d9b441'; g.strokeStyle='#6e5410'; g.lineWidth=2;
+  g.beginPath(); g.arc(x,y,9,0,7); g.fill(); g.stroke();
+  g.fillStyle='#6e5410'; g.fillText('1',x,y+4);
+}
+function draw(){
+  g.clearRect(0,0,360,500);
+  g.textAlign='center'; g.font='bold 11px system-ui';
+  g.fillStyle='#ccc'; g.fillRect(0,ROW-30,360,70);
+  SLOTS.forEach((s,i) => {
+    const x = slotX(i), lit = flash && flash.i===i && performance.now() < flash.until;
+    g.fillStyle = lit ? '#ffe14d' : '#111';
+    g.fillRect(x-14,ROW,4,24); g.fillRect(x+10,ROW,4,24); g.fillRect(x-14,ROW+20,28,4);
+    g.fillStyle = s===7 ? '#c00' : '#111'; g.fillRect(x-15,ROW+26,30,13);
+    g.fillStyle='#fff'; g.fillText(s==='R' ? 'R' : s.toFixed(2).replace('.',':'), x, ROW+36);
+  });
+  g.fillStyle='#999';
+  for (let i=0;i<=COLS;i++) g.fillRect(11+i*24,260,2,235);
+  cols.forEach((n,i) => { for (let j=0;j<n;j++) disc(colX(i), 484-j*19); });
+  for (const x of [15,345]){ g.fillStyle='#111'; g.fillRect(x-11,START+10,22,8); }
+  if (coin) disc(coin.x, coin.y);
+  if (charge){
+    disc(charge.side==='L' ? 15 : 345, START);
+    g.fillStyle='#111'; g.fillRect(80,20,200,12);
+    g.fillStyle='#ffe14d'; g.fillRect(82,22,196*power(),8);
+  }
+  info.textContent = `${money.toFixed(2)} mk · ${money<1 && !coin ? 'Out of money. Press a flipper to restart.' : msg}`;
+}
+let last = performance.now(), acc = 0;
+function loop(now){
+  acc += Math.min(.05,(now-last)/1000); last = now;
+  while (acc >= DT){ if (coin) step(); acc -= DT; }
+  draw(); requestAnimationFrame(loop);
+}
+for (const side of ['L','R']){
+  const b = document.getElementById(side);
+  b.onpointerdown = e => { b.setPointerCapture(e.pointerId); press(side); };
+  b.onpointerup = () => release(side);
+  b.onpointercancel = () => charge = null;
+}
+const KEYS = {KeyA:'L', KeyL:'R'};
+onkeydown = e => { if (KEYS[e.code] && !e.repeat) press(KEYS[e.code]); };
+onkeyup = e => { if (KEYS[e.code]) release(KEYS[e.code]); };
+onblur = () => charge = null;
+reset(); requestAnimationFrame(loop);
+</script>
+</html>
