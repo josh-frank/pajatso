@@ -3,6 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Pajatso</title>
+<!-- Coin collisions follow the approach in github.com/josh-frank/bouncing-balls -->
 <style>
   body{margin:0;background:#e8601f;color:#fff;font:600 15px system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;gap:8px;padding:8px;user-select:none;-webkit-user-select:none}
   canvas{width:min(94vw,360px,calc((100vh - 130px)*.72));border:14px solid #7a4a1c;border-radius:6px;background:#b5122b}
@@ -21,13 +22,24 @@
 const g = document.getElementById('c').getContext('2d'), info = document.getElementById('info');
 const SLOTS = ['R',1,1.5,1.5,7,1.5,1.5,1,'R'];
 const slotX = i => 36 + i*36;
-const ROW = 150, START = 330, G = 900, A = 73*Math.PI/180, DT = 1/240;
-const COLS = 14, MAX = 12, colX = i => 24 + i*24;
-let money, cols, coin, charge, msg, flash;
+const ROW = 150, START = 250, G = 900, A = 73*Math.PI/180;
+const RAD = 6.5, DT = 1/480, FLOOR = 492, TOP = 290, COLS = 20, W = 360/COLS;
+let money, coins, charge, msg, flash;
+
+// Static geometry: line segments [x1,y1,x2,y2,radius,oneWay]
+const WALLS = [
+  [0,0,360,0,0], [0,0,0,500,0], [360,0,360,500,0], [0,FLOOR,360,FLOOR,0],
+  [0,70,60,0,0], [300,0,360,70,0],                              // rounded-off corners
+  ...Array.from({length:COLS-1}, (_,i) => [(i+1)*W,TOP,(i+1)*W,FLOOR,1]),
+  // pocket sides only stop falling coins, so a rising coin passes in front
+  ...SLOTS.flatMap((s,i) => [-1,1].map(k => k*(s===7?8.1:8.5)).map(d => [slotX(i)+d,ROW,slotX(i)+d,ROW+18,1.5,true])),
+];
+const newCoin = (x,y,vx=0,vy=0) => ({x, y, vx, vy, age:0, live:false});
 
 function reset(){
-  money = 10; coin = charge = flash = null;
-  cols = Array.from({length:COLS}, () => Math.floor(Math.random()*7));
+  money = 10; charge = flash = null; coins = [];
+  for (let i=0;i<COLS;i++)
+    for (let j=Math.floor(Math.random()*8);j>0;j--) coins.push(newCoin((i+.5)*W, FLOOR-RAD-(j-1)*2*RAD));
   msg = 'Onnea! (Good luck!)';
 }
 const power = () => {                 // sweeps 0 → 1 → 0 while held
@@ -35,74 +47,113 @@ const power = () => {                 // sweeps 0 → 1 → 0 while held
   return t < 1 ? t : 2-t;
 };
 function press(side){
-  if (coin || charge) return;
-  if (money < 1) return reset();
+  if (charge) return;
+  if (money < 1) return coins.some(c => c.live) ? 0 : reset();
   charge = {side, t:performance.now()};
 }
 function release(side){
   if (!charge || charge.side !== side) return;
-  const v = 590 + 270*power(), dir = side === 'L' ? 1 : -1;
-  coin = {x: side === 'L' ? 15 : 345, y: START, vx: dir*v*Math.cos(A), vy: -v*Math.sin(A)};
-  money -= 1; charge = null; msg = '';
+  const v = 500 + 300*power(), dir = side === 'L' ? 1 : -1;
+  const c = newCoin(side === 'L' ? 15 : 345, START, dir*v*Math.cos(A), -v*Math.sin(A));
+  c.live = true; coins.push(c); money -= 1; charge = null; msg = '';
 }
-function win(i){
+function win(i, coin){
   const s = SLOTS[i];
+  coins.splice(coins.indexOf(coin), 1);
   if (s === 'R'){             // house rule: R empties the tallest column to you
-    const k = cols.indexOf(Math.max(...cols)), n = cols[k];
-    cols[k] = 0; money += n; msg = `R! A column drops: +${n} mk`;
+    const col = Array.from({length:COLS}, (_,k) => coins.filter(c => !c.live && c.y > TOP && Math.floor(c.x/W) === k));
+    const best = col.reduce((a,b) => b.length > a.length ? b : a);
+    coins = coins.filter(c => !best.includes(c));
+    money += best.length; msg = `R! A column drops: +${best.length} mk`;
   } else { money += s; msg = `Voitto! +${s.toFixed(2)} mk`; }
-  flash = {i, until: performance.now()+900}; coin = null;
+  flash = {i, until: performance.now()+900};
+}
+
+// Collision response. nx,ny points from the obstacle to the coin.
+// Equal masses, so two coins split the impulse; a wall takes none.
+function bounce(a, b, nx, ny, overlap){
+  const vn = (a.vx - (b ? b.vx : 0))*nx + (a.vy - (b ? b.vy : 0))*ny;
+  const share = b ? .5 : 1, push = Math.max(0, overlap-.05)*.8*share;
+  a.x += nx*push; a.y += ny*push;
+  if (b){ b.x -= nx*push; b.y -= ny*push; }
+  if (vn >= 0) return;                        // already separating
+  const e = vn < -60 ? .55 : 0;               // slow contacts don't bounce, so piles rest
+  const j = -(1+e)*vn*share;
+  const vt = (a.vx - (b ? b.vx : 0))*-ny + (a.vy - (b ? b.vy : 0))*nx;
+  const f = Math.sign(vt)*Math.min(Math.abs(vt)*share, .1*j);   // friction
+  const ix = j*nx + f*ny, iy = j*ny - f*nx;
+  a.vx += ix; a.vy += iy;
+  if (b){ b.vx -= ix; b.vy -= iy; }
+}
+function hitWall(c, [x1,y1,x2,y2,r,oneWay]){
+  if (oneWay && c.vy < 0) return;
+  const dx = x2-x1, dy = y2-y1;
+  const t = Math.max(0, Math.min(1, ((c.x-x1)*dx + (c.y-y1)*dy)/(dx*dx+dy*dy)));
+  const nx = c.x-x1-t*dx, ny = c.y-y1-t*dy, d = Math.hypot(nx,ny);
+  if (d < RAD+r && d > 0) bounce(c, null, nx/d, ny/d, RAD+r-d);
 }
 function step(){
-  const c = coin, oy = c.y;
-  c.vy += G*DT; c.x += c.vx*DT; c.y += c.vy*DT;
-  if (c.x < 10 || c.x > 350){ c.x = Math.max(10, Math.min(350, c.x)); c.vx *= -.5; }
-  if (c.y < 12){ c.y = 12; c.vy *= -.3; }
-  if (oy < ROW && c.y >= ROW){
-    for (let i=0;i<9;i++){
-      const d = c.x - slotX(i);
-      if (Math.abs(d) < 3.5) return win(i);
-      if (Math.abs(d) < 10){ c.y = ROW-1; c.vy *= -.35; c.vx = c.vx*.4 + Math.sign(d)*50; msg = 'Rim!'; }
+  for (const c of coins){
+    c.vy += G*DT; c.x += c.vx*DT; c.y += c.vy*DT;
+  }
+  for (let it=0;it<3;it++){
+    for (let i=0;i<coins.length;i++){
+      const a = coins[i];
+      for (let k=i+1;k<coins.length;k++){
+        const b = coins[k], dx = a.x-b.x, dy = a.y-b.y;
+        if (Math.abs(dy) >= 2*RAD || Math.abs(dx) >= 2*RAD) continue;
+        const d = Math.hypot(dx,dy);
+        if (d < 2*RAD && d > 0) bounce(a, b, dx/d, dy/d, 2*RAD-d);
+      }
+      for (const w of WALLS) hitWall(a, w);
     }
   }
-  if (c.vy > 0 && c.y > 345){        // missed: coin joins a storage column
-    const k = Math.max(0, Math.min(COLS-1, Math.round((c.x-24)/24)));
-    if (cols[k] < MAX) cols[k]++;    // a full column spills into the house box
-    msg = 'Ohi! (Missed)'; coin = null;
+  for (const c of [...coins]){
+    if (!c.live) continue;
+    c.age += DT;
+    if (c.vy > 0 && c.y > ROW+6 && c.y < ROW+18){
+      const i = SLOTS.findIndex((_,i) => Math.abs(c.x-slotX(i)) < 7.5);
+      if (i >= 0){ win(i, c); continue; }
+    }
+    if (c.y > TOP+RAD && Math.hypot(c.vx,c.vy) < 40){ c.live = false; msg = 'Ohi! (Missed)'; }
+    else if (c.age > 6){                       // stuck or column full: into the house box
+      coins.splice(coins.indexOf(c), 1); msg = 'Into the house box';
+    } else if (Math.abs(c.vx) < 1 && c.age > 1) c.vx = Math.random()*30-15;  // don't balance on a tip
   }
 }
 function disc(x,y){
-  g.fillStyle='#d9b441'; g.strokeStyle='#6e5410'; g.lineWidth=2;
-  g.beginPath(); g.arc(x,y,9,0,7); g.fill(); g.stroke();
-  g.fillStyle='#6e5410'; g.fillText('1',x,y+4);
+  g.fillStyle='#d9b441'; g.strokeStyle='#6e5410'; g.lineWidth=1.5;
+  g.beginPath(); g.arc(x,y,RAD-.5,0,7); g.fill(); g.stroke();
 }
 function draw(){
   g.clearRect(0,0,360,500);
   g.textAlign='center'; g.font='bold 11px system-ui';
-  g.fillStyle='#ccc'; g.fillRect(0,ROW-30,360,70);
+  g.fillStyle='#ccc'; g.fillRect(0,ROW-24,360,62);
+  g.lineCap='round';
+  for (const [x1,y1,x2,y2,r] of WALLS){
+    g.strokeStyle='#222'; g.lineWidth=Math.max(2,2*r);
+    g.beginPath(); g.moveTo(x1,y1); g.lineTo(x2,y2); g.stroke();
+  }
   SLOTS.forEach((s,i) => {
     const x = slotX(i), lit = flash && flash.i===i && performance.now() < flash.until;
-    g.fillStyle = lit ? '#ffe14d' : '#111';
-    g.fillRect(x-14,ROW,4,24); g.fillRect(x+10,ROW,4,24); g.fillRect(x-14,ROW+20,28,4);
-    g.fillStyle = s===7 ? '#c00' : '#111'; g.fillRect(x-15,ROW+26,30,13);
-    g.fillStyle='#fff'; g.fillText(s==='R' ? 'R' : s.toFixed(2).replace('.',':'), x, ROW+36);
+    g.fillStyle = lit ? '#ffe14d' : s===7 ? '#c00' : '#111'; g.fillRect(x-15,ROW+22,30,13);
+    g.fillStyle = lit ? '#000' : '#fff';
+    g.fillText(s==='R' ? 'R' : s.toFixed(2).replace('.',':'), x, ROW+32);
   });
-  g.fillStyle='#999';
-  for (let i=0;i<=COLS;i++) g.fillRect(11+i*24,260,2,235);
-  cols.forEach((n,i) => { for (let j=0;j<n;j++) disc(colX(i), 484-j*19); });
-  for (const x of [15,345]){ g.fillStyle='#111'; g.fillRect(x-11,START+10,22,8); }
-  if (coin) disc(coin.x, coin.y);
+  for (const x of [15,345]){ g.fillStyle='#111'; g.fillRect(x-11,START+8,22,7); }
+  for (const c of coins) disc(c.x, c.y);
   if (charge){
     disc(charge.side==='L' ? 15 : 345, START);
-    g.fillStyle='#111'; g.fillRect(80,20,200,12);
-    g.fillStyle='#ffe14d'; g.fillRect(82,22,196*power(),8);
+    g.fillStyle='#111'; g.fillRect(80,90,200,12);
+    g.fillStyle='#ffe14d'; g.fillRect(82,92,196*power(),8);
   }
-  info.textContent = `${money.toFixed(2)} mk · ${money<1 && !coin ? 'Out of money. Press a flipper to restart.' : msg}`;
+  const broke = money < 1 && !coins.some(c => c.live);
+  info.textContent = `${money.toFixed(2)} mk · ${broke ? 'Out of money. Press a flipper to restart.' : msg}`;
 }
 let last = performance.now(), acc = 0;
 function loop(now){
   acc += Math.min(.05,(now-last)/1000); last = now;
-  while (acc >= DT){ if (coin) step(); acc -= DT; }
+  while (acc >= DT){ step(); acc -= DT; }
   draw(); requestAnimationFrame(loop);
 }
 for (const side of ['L','R']){
